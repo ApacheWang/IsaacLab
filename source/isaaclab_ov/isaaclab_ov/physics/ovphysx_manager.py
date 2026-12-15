@@ -148,6 +148,43 @@ logger = logging.getLogger(__name__)
 _OVPHYSX_NUM_THREADS = 8
 
 
+# DO NOT MERGE. This benchmark setup belongs to integration/ovphysx-next only.
+# Drop this commit before merging into main or a release branch.
+# ISAACLAB_OVPHYSX_EXECUTOR=builtin keeps OvPhysX's own worker threads.
+_OVPHYSX_EXECUTOR_ENV = "ISAACLAB_OVPHYSX_EXECUTOR"
+
+
+def _bind_ovfoundation_executor(physx: Any) -> Any:
+    """Give an OvPhysX instance ovfoundation's executor before it attaches a stage.
+
+    Returns:
+        The reference on ovfoundation's scheduler, to release after the instance is destroyed, or None when
+        OvPhysX keeps its own worker threads.
+    """
+    choice = os.environ.get(_OVPHYSX_EXECUTOR_ENV, "ovfoundation")
+    if choice == "builtin":
+        logger.info("OvPhysX runs on its own worker threads (%s=builtin)", _OVPHYSX_EXECUTOR_ENV)
+        return None
+    if choice != "ovfoundation":
+        raise ValueError(f"{_OVPHYSX_EXECUTOR_ENV}={choice!r} is neither 'ovfoundation' nor 'builtin'")
+    try:
+        import ovfoundation.executor
+        import ovfoundation.tasking
+    except ImportError as exc:
+        raise RuntimeError(
+            "OvPhysX runs on ovfoundation's executor on this branch, which needs an ovfoundation build that provides"
+            f" ovfoundation.executor. Install one, or set {_OVPHYSX_EXECUTOR_ENV}=builtin."
+        ) from exc
+    tasking = ovfoundation.tasking.initialize(thread_count=_OVPHYSX_NUM_THREADS)
+    try:
+        physx.set_executor(ovfoundation.executor.executor())
+    except BaseException:
+        tasking.release()
+        raise
+    logger.info("OvPhysX runs on ovfoundation's executor with %d workers", _OVPHYSX_NUM_THREADS)
+    return tasking
+
+
 class OvPhysxSceneDataBackend(SceneDataBackend):
     """Scene-data backend for the OVPhysX physics manager.
 
@@ -324,6 +361,8 @@ class OvPhysxSceneDataBackend(SceneDataBackend):
 class OvPhysxBackend:
     """Own the native OVPhysX runtime and either own or borrow its stage."""
 
+    _ovfoundation_tasking: Any = None
+
     def __init__(self, cfg: OvPhysxBackendCfg, *, scene: OvstageBackend | None = None):
         ovphysx.bootstrap()
         cache_dir = cfg.cooked_collider_cache_dir
@@ -345,7 +384,6 @@ class OvPhysxBackend:
 
         is_gpu = cfg.device.startswith("cuda:")
         carbonite_overrides = {
-            "/physics/physxDispatcher": True,
             "/physics/updateToUsd": False,
             "/physics/updateVelocitiesToUsd": False,
             "/physics/updateParticlesToUsd": False,
@@ -359,12 +397,13 @@ class OvPhysxBackend:
             config=ovphysx.PhysXConfig(carbonite_overrides=carbonite_overrides),
             active_cuda_gpus=cfg.device.removeprefix("cuda:") if is_gpu else None,
         )
-        if thread_key is not None:
-            try:
+        try:
+            if thread_key is not None:
                 self.physx.set_config(thread_key, _OVPHYSX_NUM_THREADS)
-            except BaseException:
-                self.physx.destroy()
-                raise
+            self._ovfoundation_tasking = _bind_ovfoundation_executor(self.physx)
+        except BaseException:
+            self.physx.destroy()
+            raise
         self.scene = scene
         self.owns_scene = scene is None
         self.stage: Any = None
@@ -438,6 +477,10 @@ class OvPhysxBackend:
         finally:
             if release_owners:
                 self.physx = None
+                # OvPhysX waited for every task it gave the executor before destroy() returned.
+                if self._ovfoundation_tasking is not None:
+                    self._ovfoundation_tasking.release()
+                    self._ovfoundation_tasking = None
                 if self.owns_scene and self.scene is not None:
                     self.scene.close()
                 self.stage = None
