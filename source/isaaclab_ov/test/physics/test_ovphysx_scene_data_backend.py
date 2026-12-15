@@ -410,6 +410,7 @@ def test_population_respects_physics_config_and_preserves_clone_data(
     import numpy as np
     import ovstage
     from isaaclab_ov.stage import OvstageBackend, OvstageBackendCfg
+    from ovphysx import attributes
 
     from pxr import Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
@@ -440,7 +441,8 @@ def test_population_respects_physics_config_and_preserves_clone_data(
     joint = UsdPhysics.RevoluteJoint.Define(stage, "/World/Prototype/Joint")
     joint.CreateBody0Rel().SetTargets(["/World/Prototype/Body"])
     joint.CreateBody1Rel().SetTargets(["/World/Prototype/Other"])
-    UsdPhysics.DriveAPI.Apply(joint.GetPrim(), "angular").CreateStiffnessAttr(42.0)
+    stiffness_per_degree = 42.0
+    UsdPhysics.DriveAPI.Apply(joint.GetPrim(), "angular").CreateStiffnessAttr(stiffness_per_degree)
     joint.GetPrim().AddAppliedSchema("PhysxJointAxisAPI:angular")
     joint.GetPrim().AddAppliedSchema("PhysxDrivePerformanceEnvelopeAPI:angular")
     UsdPhysics.CollisionAPI.Apply(UsdGeom.Plane.Define(stage, "/World/Plane").GetPrim())
@@ -484,7 +486,10 @@ def test_population_respects_physics_config_and_preserves_clone_data(
         np.testing.assert_allclose(read("/World/Override", "physics:gravityDirection"), [1.0, 0.0, 0.0])
         np.testing.assert_allclose(read("/World/Copy/Body", "physxRigidBody:sleepThreshold"), [50.0])
         np.testing.assert_allclose(read("/World/Copy/Other", "physxRigidBody:sleepThreshold"), [0.123])
-        np.testing.assert_allclose(read("/World/Copy/Joint", "drive:angular:physics:stiffness"), [42.0])
+        # USD authors stiffness per degree. OvPhysX populates the stage in the SDK's joint units.
+        angle_unit = attributes.UNITS["joint_coordinate"]["variants"]["angular"]
+        stiffness = stiffness_per_degree * {"deg": 1.0, "rad": 180.0 / np.pi}[angle_unit]
+        np.testing.assert_allclose(read("/World/Copy/Joint", "drive:angular:physics:stiffness"), [stiffness])
         np.testing.assert_allclose(
             read("/World/Copy/Joint", "physxJointAxis:angular:maxJointVelocity"), [np.finfo(np.float32).max]
         )
