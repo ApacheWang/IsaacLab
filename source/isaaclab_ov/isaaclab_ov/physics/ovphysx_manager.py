@@ -31,7 +31,7 @@ import numpy as np
 import ovphysx
 import ovstage
 import warp as wp
-from ovphysx.types import CompiledStageCacheMode, GlobalConfigKey
+from ovphysx.types import CompiledStageCacheMode, ConfigKey, GlobalConfigKey
 
 from pxr import Plug, Sdf, Usd, UsdPhysics
 
@@ -144,6 +144,8 @@ def _set_scene_dynamics_device(scene_prim: Usd.Prim, device: str) -> None:
 
 
 logger = logging.getLogger(__name__)
+
+_OVPHYSX_NUM_THREADS = 8
 
 
 class OvPhysxSceneDataBackend(SceneDataBackend):
@@ -324,14 +326,24 @@ class OvPhysxBackend:
 
     def __init__(self, cfg: OvPhysxBackendCfg, *, scene: OvstageBackend | None = None):
         ovphysx.bootstrap()
-        # Process-wide and frozen once a native instance exists; the SDK then rejects any write, even an equal one.
-        requested = cfg.ovd_recording_capable
-        if requested is not None and requested != ovphysx.get_global_config(GlobalConfigKey.OVD_RECORDING_CAPABLE):
-            ovphysx.set_global_config(GlobalConfigKey.OVD_RECORDING_CAPABLE, requested)
-        is_gpu = cfg.device.startswith("cuda:")
         cache_dir = cfg.cooked_collider_cache_dir
         if cache_dir == DEFAULT_COOKED_COLLIDER_CACHE_DIR:
             cache_dir = _prepare_default_cache_dir(cache_dir)
+
+        # Startup settings cannot be written again while another instance is alive, even with the same value.
+        settings = [
+            (GlobalConfigKey.OVD_RECORDING_CAPABLE, cfg.ovd_recording_capable),
+            (GlobalConfigKey.COOKED_COLLIDER_CACHE_DIRECTORY, cache_dir),
+        ]
+        # The released SDK sets the solver thread count globally. Newer versions set it per instance.
+        thread_key = getattr(ConfigKey, "NUM_THREADS", None)
+        if thread_key is None:
+            settings.append((GlobalConfigKey.NUM_THREADS, _OVPHYSX_NUM_THREADS))
+        for key, value in settings:
+            if value is not None and value != ovphysx.get_global_config(key):
+                ovphysx.set_global_config(key, value)
+
+        is_gpu = cfg.device.startswith("cuda:")
         carbonite_overrides = {
             "/physics/physxDispatcher": True,
             "/physics/updateToUsd": False,
@@ -344,11 +356,15 @@ class OvPhysxBackend:
         # CPU scenes select CPU dynamics through their scene attributes (see _set_scene_dynamics_device).
         # OVPhysX's process-wide CPU-only mode is irreversible and would block later CUDA scenes.
         self.physx = ovphysx.PhysX(
-            config=ovphysx.PhysXConfig(
-                num_threads=8, cooked_collider_cache_dir=cache_dir, carbonite_overrides=carbonite_overrides
-            ),
+            config=ovphysx.PhysXConfig(carbonite_overrides=carbonite_overrides),
             active_cuda_gpus=cfg.device.removeprefix("cuda:") if is_gpu else None,
         )
+        if thread_key is not None:
+            try:
+                self.physx.set_config(thread_key, _OVPHYSX_NUM_THREADS)
+            except BaseException:
+                self.physx.destroy()
+                raise
         self.scene = scene
         self.owns_scene = scene is None
         self.stage: Any = None

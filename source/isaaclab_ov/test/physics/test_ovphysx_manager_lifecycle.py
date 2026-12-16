@@ -28,17 +28,13 @@ _CPU_DEVICES = test_devices(DeviceScope.CPU)
 _CUDA_DEVICES = test_devices(DeviceScope.CUDA)
 
 
-class _FakePhysXConfig:
-    def __init__(self, num_threads=None, cooked_collider_cache_dir=None, carbonite_overrides=None):
-        self.num_threads = num_threads
-        self.cooked_collider_cache_dir = cooked_collider_cache_dir
-        self.carbonite_overrides = carbonite_overrides or {}
-
-
 class _FakePhysX:
     def __init__(self, active_cuda_gpus=None, config=None):
         self.active_cuda_gpus = active_cuda_gpus
         self.config = config
+
+    def set_config(self, key, value):
+        pass
 
 
 @pytest.fixture
@@ -75,10 +71,15 @@ def manager_module(manager):
 
 
 def _fake_ovphysx_module(bootstrap):
+    from ovphysx import PhysXConfig
+
     module = ModuleType("ovphysx")
     module.bootstrap = bootstrap
     module.PhysX = _FakePhysX
-    module.PhysXConfig = _FakePhysXConfig
+    module.PhysXConfig = PhysXConfig
+    settings = {}
+    module.get_global_config = settings.get
+    module.set_global_config = settings.__setitem__
     return module
 
 
@@ -524,6 +525,11 @@ def test_live_ovd_recording(tmp_path):
                 sim.step(render=False)
                 manager = sim.backend_manager
                 physx = manager.get_physx_instance()
+                assert ovphysx.get_global_config(ovphysx.GlobalConfigKey.COOKED_COLLIDER_CACHE_DIRECTORY) == cache
+                if hasattr(ovphysx.ConfigKey, "NUM_THREADS"):
+                    assert physx.get_config(ovphysx.ConfigKey.NUM_THREADS) == 8
+                else:
+                    assert ovphysx.get_global_config(ovphysx.GlobalConfigKey.NUM_THREADS) == 8
                 if physics.ovd_recording_capable is not True:
                     disabled = ovphysx.OmniPvdDestination.file(f"{capture}.{physics.ovd_recording_capable}.ovd")
                     with pytest.raises(RuntimeError):
@@ -672,15 +678,22 @@ def test_scenes_author_device_dynamics_and_broadphase(monkeypatch, manager, devi
 
 
 def test_construct_physx_forwards_cooked_collider_cache_dir(monkeypatch, manager_module, tmp_path):
-    """Configured, default, and unset cache directories reach ``PhysXConfig`` unchanged."""
+    """An explicit path configures the shared cache. None inherits its existing location."""
     from isaaclab_ov.physics.ovphysx_manager_cfg import DEFAULT_COOKED_COLLIDER_CACHE_DIR, OvPhysxBackendCfg, OvPhysxCfg
+    from ovphysx.types import GlobalConfigKey
 
-    monkeypatch.setattr(manager_module, "ovphysx", _fake_ovphysx_module(lambda: None))
+    runtime = _fake_ovphysx_module(lambda: None)
+    monkeypatch.setattr(manager_module, "ovphysx", runtime)
 
     assert OvPhysxCfg().cooked_collider_cache_dir == DEFAULT_COOKED_COLLIDER_CACHE_DIR
-    for cache_dir in (DEFAULT_COOKED_COLLIDER_CACHE_DIR, str(tmp_path / "configured_cache"), None):
-        backend = manager_module.OvPhysxBackend(OvPhysxBackendCfg(device="cpu", cooked_collider_cache_dir=cache_dir))
-        assert backend.physx.config.cooked_collider_cache_dir == cache_dir
+    custom = str(tmp_path / "configured_cache")
+    for cache_dir, expected in (
+        (DEFAULT_COOKED_COLLIDER_CACHE_DIR, DEFAULT_COOKED_COLLIDER_CACHE_DIR),
+        (custom, custom),
+        (None, custom),
+    ):
+        manager_module.OvPhysxBackend(OvPhysxBackendCfg(device="cpu", cooked_collider_cache_dir=cache_dir))
+        assert runtime.get_global_config(GlobalConfigKey.COOKED_COLLIDER_CACHE_DIRECTORY) == expected
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX ownership and mode semantics")

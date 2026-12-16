@@ -90,6 +90,7 @@ def test_manager_supports_pinned_runtime_api(manager, monkeypatch, tmp_path, dev
     """
     import isaaclab_ov.physics.ovphysx_manager as module
     from isaaclab_ov.physics import OvPhysxBackendCfg
+    from ovphysx import PhysXConfig
 
     cache_dir = str(tmp_path / "cooked_colliders")
 
@@ -101,8 +102,12 @@ def test_manager_supports_pinned_runtime_api(manager, monkeypatch, tmp_path, dev
             cls.cpu_mode = enabled
 
         def __init__(self, *, active_cuda_gpus=None, config=None):
+            self.settings = {}
             self.constructor = {"active_cuda_gpus": active_cuda_gpus, "config": config}
             self.calls = []
+
+        def set_config(self, key, value):
+            self.settings[key] = value
 
         def step_sync(self, *, dt):
             self.calls.append(("step_sync", dt))
@@ -110,15 +115,14 @@ def test_manager_supports_pinned_runtime_api(manager, monkeypatch, tmp_path, dev
         def update_articulations_kinematic(self):
             self.calls.append(("update_articulations_kinematic",))
 
-    # Strict signature: a keyword the real wheel would reject fails here.
-    def pinned_config(*, num_threads=None, cooked_collider_cache_dir=None, carbonite_overrides=None):
-        return SimpleNamespace(
-            num_threads=num_threads,
-            cooked_collider_cache_dir=cooked_collider_cache_dir,
-            carbonite_overrides=carbonite_overrides,
-        )
-
-    runtime = SimpleNamespace(PhysX=PinnedPhysX, PhysXConfig=pinned_config, bootstrap=lambda: None)
+    settings = {}
+    runtime = SimpleNamespace(
+        PhysX=PinnedPhysX,
+        PhysXConfig=PhysXConfig,
+        bootstrap=lambda: None,
+        get_global_config=settings.get,
+        set_global_config=settings.__setitem__,
+    )
     monkeypatch.setattr(module, "ovphysx", runtime)
 
     backend = module.OvPhysxBackend(OvPhysxBackendCfg(device=device, cooked_collider_cache_dir=cache_dir))
@@ -130,8 +134,11 @@ def test_manager_supports_pinned_runtime_api(manager, monkeypatch, tmp_path, dev
 
     assert PinnedPhysX.cpu_mode is None
     assert physx.constructor["active_cuda_gpus"] == expected_active_cuda_gpus
-    assert physx.constructor["config"].num_threads == 8
-    assert physx.constructor["config"].cooked_collider_cache_dir == cache_dir
+    if hasattr(module.ConfigKey, "NUM_THREADS"):
+        assert physx.settings[module.ConfigKey.NUM_THREADS] == 8
+    else:
+        assert settings[module.GlobalConfigKey.NUM_THREADS] == 8
+    assert settings[module.GlobalConfigKey.COOKED_COLLIDER_CACHE_DIRECTORY] == cache_dir
     assert physx.constructor["config"].carbonite_overrides["/ovphysx/clone/useEnvIds"] is device.startswith("cuda")
     assert physx.calls == [("step_sync", 0.02), ("update_articulations_kinematic",)]
     assert manager._scene_data_backend.transforms_timestamp > version
